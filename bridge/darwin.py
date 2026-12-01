@@ -64,6 +64,29 @@ def parse_kafka_value(raw: bytes) -> dict | None:
         return None
 
 
+def split_pport(pport: dict) -> list[dict]:
+    """
+    Split a Pport whose `uR` batches several TS or scheduleFormations entries
+    (Darwin sends a list instead of a single object when it coalesces updates)
+    into one Pport per entry, so the single-entry extractors below see each.
+    Other uR content (schedules, which are already list-aware) stays on the
+    first returned Pport only, so it is not processed twice.
+    """
+    ur = pport.get("uR")
+    if not isinstance(ur, dict):
+        return [pport]
+    batched = {k: v for k, v in ur.items()
+               if k in ("TS", *_SF_KEYS) and isinstance(v, list)}
+    if not batched:
+        return [pport]
+    rest = {k: v for k, v in ur.items() if k not in batched}
+    out = [{**pport, "uR": rest}]
+    for key, entries in batched.items():
+        out.extend({**pport, "uR": {"updateOrigin": ur.get("updateOrigin"), key: e}}
+                   for e in entries if e)
+    return out
+
+
 def extract_schedules(pport: dict, origin: str = WATRLMN, dest: str = FARNHAM) -> list[dict]:
     """
     Return a list of {rid, std, pta_dest} for any origin→dest services in a

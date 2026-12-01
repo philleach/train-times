@@ -27,6 +27,7 @@ import config
 import ldbsv
 from darwin import (
     _SF_KEYS,
+    split_pport,
     FARNHAM,
     WATRLMN,
     extract_dest_eta,
@@ -500,10 +501,11 @@ def run():
             if DEBUG_RAW:
                 log.debug("RAW: %s", json.dumps(pport, indent=2))
 
-            for direction in directions:
-                direction.handle_schedules(pport, mqtt_client)
-                direction.handle_ts(pport, mqtt_client)
-                direction.handle_formation(pport, mqtt_client)
+            for part in split_pport(pport):
+                for direction in directions:
+                    direction.handle_schedules(part, mqtt_client)
+                    direction.handle_ts(part, mqtt_client)
+                    direction.handle_formation(part, mqtt_client)
 
     except KeyboardInterrupt:
         log.info("Shutting down")

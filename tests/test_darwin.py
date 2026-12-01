@@ -7,6 +7,7 @@ from bridge.darwin import (
     extract_schedules,
     extract_ts_update,
     parse_kafka_value,
+    split_pport,
 )
 
 
@@ -257,3 +258,19 @@ class TestExtractFormation:
     def test_no_coaches_returns_none(self):
         pport = {"uR": {"scheduleFormations": {"rid": "r1", "formation": {"fid": "f1", "coaches": {}}}}}
         assert extract_formation(pport) is None
+
+
+def test_split_pport_batched_ts_list():
+    """Darwin sometimes batches TS updates as a list — this crashed the bridge."""
+    loc = {"tpl": "WATRLMN", "ptd": "08:00", "dep": {"et": "08:05"}, "plat": "5"}
+    pport = _pport_ts([loc], rid="a")
+    pport["uR"]["TS"] = [dict(pport["uR"]["TS"]), {**pport["uR"]["TS"], "rid": "b"}]
+    parts = split_pport(pport)
+    updates = [extract_ts_update(p, {"a", "b"}) for p in parts]
+    assert [u["rid"] for u in updates if u] == ["a", "b"]
+    assert all(u["etd"] == "08:05" for u in updates if u)
+
+
+def test_split_pport_single_ts_unchanged():
+    pport = _pport_ts([{"tpl": "FARNHAM", "arr": {"et": "09:00"}}])
+    assert split_pport(pport) == [pport]
