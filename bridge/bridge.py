@@ -247,11 +247,37 @@ class Direction:
             log.debug("[%s] cached formation rid=%s (%s) %d cars",
                       self.name, rid, where, fo["length"])
 
-    def enrich_from_ldbsv(self, mqtt_client: mqtt.Client):
-        """From one LDBSV board fetch: (1) fill coach counts for tracked services
-        Darwin hasn't given a formation, and (2) publish the next train's calling
-        points. LDBSV confirms formation only near departure, so this is polled
-        periodically. No-op without a key; never raises."""
+    def _merge_ldbsv_trains(self, board: dict) -> bool:
+        """Darwin-outage fallback: add/refresh services straight from the LDBSV
+        board. New rids join known_rids, so if Darwin comes back its TS updates
+        carry on from here. Returns True if state changed."""
+        now = _now_mins()
+        changed = False
+        for t in ldbsv.trains_from_board(board, self.dest_crs):
+            rid = t["rid"]
+            if rid in self.state:
+                cur = self.state[rid]
+                live = {k: v for k, v in t.items() if k not in ("rid", "std")}
+                if any(cur.get(k) != v for k, v in live.items()):
+                    cur.update(live)
+                    changed = True
+                continue
+            if _mins_since(t["std"], now) > 2:
+                continue  # already departed
+            self.known_rids.add(rid)
+            self.pending.pop(rid, None)
+            self.state[rid] = {**t, **self.formation.get(rid, {})}
+            log.info("[%s] %s dep %s arr %s (from LDBSV)",
+                     self.name, rid, t["std"], t["eta_dest"])
+            changed = True
+        return changed
+
+    def enrich_from_ldbsv(self, mqtt_client: mqtt.Client, darwin_stale: bool = False):
+        """From one LDBSV board fetch: (1) if Darwin has gone quiet, take the
+        departures themselves from the board, (2) fill coach counts for tracked
+        services Darwin hasn't given a formation, and (3) publish the next
+        train's calling points. LDBSV confirms formation only near departure,
+        so this is polled periodically. No-op without a key; never raises."""
         if not config.LDBSV_KEY:
             return
         board = ldbsv.board(self.origin_crs, self.dest_crs,
@@ -259,7 +285,7 @@ class Direction:
         if not board:
             return
 
-        changed = False
+        changed = self._merge_ldbsv_trains(board) if darwin_stale else False
         for rid, fo in ldbsv.formations_from_board(board).items():
             t = self.state.get(rid)
             if not t or t.get("length"):
@@ -321,6 +347,10 @@ _HEARTBEAT_INTERVAL = 30   # publish a heartbeat this often so the Pico knows th
 _WC_EVERY_N_TICKS = 2      # poll TfL once every N heartbeats (~60s)
 _LDBSV_INTERVAL = 60       # how often to top up coach counts from LDBSV
 _PRUNE_INTERVAL = 15       # how often to drop departed services from the board
+# The full-network Push Port normally delivers many messages a minute. If none
+# arrive for this long, treat Darwin as down: warn, and build departures from
+# the LDBSV board instead (see Direction._merge_ldbsv_trains).
+_DARWIN_STALE_SECS = int(os.getenv("DARWIN_STALE_SECS", "600"))
 # On startup, rewind this many hours to rebuild state. Replaying the whole day of
 # the full-network Push Port is far too slow and re-runs on every restart; a few
 # hours is enough to repopulate the next departures (via schedules and the live-TS
@@ -457,6 +487,10 @@ def run():
 
     last_ldbsv = 0.0
     last_prune = 0.0
+    # Start the staleness clock at startup: a healthy feed delivers its replay
+    # within seconds, so an empty topic trips the fallback after _DARWIN_STALE_SECS.
+    last_darwin = time.monotonic()
+    darwin_stale = False
     try:
         # Wait for partition assignment, then rewind a bounded window to rebuild state.
         t0 = time.monotonic()
@@ -473,10 +507,17 @@ def run():
             # didn't give a formation. Done on this thread so all state stays
             # single-threaded; the HTTP call has a short timeout.
             now_t = time.monotonic()
+            quiet = now_t - last_darwin
+            if not darwin_stale and quiet >= _DARWIN_STALE_SECS:
+                darwin_stale = True
+                last_ldbsv = 0.0  # fill the board now rather than on the next tick
+                log.warning("No Darwin messages for %.0fs — feed looks down; "
+                            "building departures from LDBSV", quiet)
+
             if now_t - last_ldbsv >= _LDBSV_INTERVAL:
                 last_ldbsv = now_t
                 for direction in directions:
-                    direction.enrich_from_ldbsv(mqtt_client)
+                    direction.enrich_from_ldbsv(mqtt_client, darwin_stale)
 
             # Drop departed services on a steady cadence. publish() prunes via
             # _upcoming() and dedups, so this is a no-op unless the board changed.
@@ -493,6 +534,11 @@ def run():
                 if msg.error().code() != KafkaError._PARTITION_EOF:
                     log.error("Kafka error: %s", msg.error())
                 continue
+
+            last_darwin = now_t
+            if darwin_stale:
+                darwin_stale = False
+                log.warning("Darwin feed is back — leaving LDBSV fallback")
 
             pport = parse_kafka_value(msg.value())
             if pport is None:

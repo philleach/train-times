@@ -3,6 +3,8 @@ OpenLDBSVWS (Live Arrival & Departure Boards, Staff Version) REST client.
 
 Darwin's Push Port doesn't always carry scheduleFormations for the services we
 track, so we fill in coach counts from LDBSV (Rail Data Marketplace REST API).
+If the Darwin Kafka feed goes quiet altogether, the bridge also builds the
+departures themselves from the board (see trains_from_board).
 
 The per-RID operation (GetServiceDetailsByRID) isn't routed on the RDM product,
 but GetDepBoardWithDetails is — and its response carries `formation` per
@@ -126,6 +128,50 @@ def calling_points_from_service(service: dict, dest_crs: str) -> list:
         out.append(stop)
         if crs.upper() == dest_crs:
             break
+    return out
+
+
+def train_from_service(service: dict, dest_crs: str) -> dict | None:
+    """Build a bridge train dict {rid, std, etd, platform, cancelled, eta_dest}
+    from one board service, in the same shape the Darwin path produces.
+
+    Used as a fallback when the Darwin Kafka feed goes quiet. Returns None for
+    services with no origin departure or that don't reach dest_crs."""
+    rid = service.get("rid")
+    std = _hhmm(service.get("std"))
+    if not rid or not std or service.get("isPassengerService") is False:
+        return None
+    dest_crs = dest_crs.upper()
+    dest = next((loc for loc in service.get("subsequentLocations") or []
+                 if (loc.get("crs") or "").upper() == dest_crs and not loc.get("isPass")),
+                None)
+    if dest is None:
+        return None
+
+    cancelled = bool(service.get("isCancelled") or dest.get("isCancelled"))
+    if service.get("departureType") == "Delayed":
+        etd = "Delayed"
+    else:
+        etd = _hhmm(service.get("atd") or service.get("etd"))
+        etd = "On time" if (etd is None or etd == std) else etd
+    plat = service.get("platform")
+    return {
+        "rid": rid,
+        "std": std,
+        "etd": etd,
+        "platform": str(plat) if plat else None,
+        "cancelled": cancelled,
+        "eta_dest": _hhmm(dest.get("ata") or dest.get("eta") or dest.get("sta")),
+    }
+
+
+def trains_from_board(board_doc: dict, dest_crs: str) -> list:
+    """Train dicts (see train_from_service) for every usable board service."""
+    out = []
+    for s in (board_doc or {}).get("trainServices") or []:
+        t = train_from_service(s, dest_crs)
+        if t:
+            out.append(t)
     return out
 
 

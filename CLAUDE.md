@@ -87,6 +87,7 @@ Because Darwin's Push Port usually lacks `scheduleFormations` for our services, 
 - **Gateway base URL** (default in `config.py`): `https://api1.raildata.org.uk/1010-live-arrival-and-departure-boards---staff-version1_0/LDBSVWS`. Hitting upstream `realtime.nationalrail.co.uk` directly gives 401.
 - **Only `GetArrDepBoardWithDetails` routes** on this product — `GetServiceDetailsByRID` and `GetDepBoardWithDetails` return Apigee `RouteFailed`. So we fetch the board (origin CRS, `filterCrs`=dest, `filterType=to`) and read `formation` per service, keyed by RID. DateTime path param is `yyyyMMddTHHmmss`.
 - Polled every 60s on the bridge's **main loop** (state stays single-threaded). `enrich_from_ldbsv` only fills `length` for tracked rids Darwin didn't cover (Darwin SF wins, and is the only source of `first`). The board confirms `length` only **near departure**, so typically just the next train (or two) gets a count.
+- **Darwin-outage fallback:** if no Kafka message arrives for `DARWIN_STALE_SECS` (default 600), the bridge logs a warning and builds the departures themselves from the same board (`ldbsv.trains_from_board` → `Direction._merge_ldbsv_trains`), refreshing etd/platform/cancelled/eta_dest each poll. It switches back automatically when Darwin messages resume. The board covers ~2h, so expect ~4 trains rather than 6.
 
 ## MQTT
 
